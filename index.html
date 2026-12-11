@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<!-- Mush It : page téléphone. Bluetooth (BLE) vers l'ESP32 + envoi vers Google Sheets toutes les 5 min. -->
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mush It</title>
+<style>
+  body { margin: 0; background: #0f1513; color: #e8efe9; font: 16px system-ui, sans-serif; }
+  main { max-width: 520px; margin: auto; padding: 12px; }
+  header { display: flex; justify-content: space-between; font-size: 20px; font-weight: 700; padding: 6px 2px 12px; }
+  .card { background: #18201d; border-radius: 16px; padding: 14px; margin-bottom: 10px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .lbl { color: #8fa198; font-size: 13px; text-transform: uppercase; letter-spacing: .5px; }
+  .big { font-size: clamp(64px, 24vw, 140px); font-weight: 700; }
+  .mid { font-size: 44px; font-weight: 700; }
+  .hint { color: #8fa198; font-size: 14px; }
+  .ok { color: #6fd08c; } .warn { color: #f0a04b; }
+  button { font: inherit; font-weight: 600; color: #e8efe9; background: #26302b; border: 0; border-radius: 12px; padding: 14px; }
+  button:disabled { opacity: .35; }
+  .primary, .sel { background: #6fd08c; color: #0b1a10; }
+  .wide { width: 100%; }
+  .sp { display: flex; align-items: center; justify-content: space-between; margin: 8px 0; }
+  .sp button { width: 64px; height: 64px; border-radius: 50%; font-size: 30px; }
+  .modes { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 8px; }
+  input { width: 100%; box-sizing: border-box; padding: 10px; margin: 8px 0; border-radius: 10px; border: 0; }
+  pre { white-space: pre-wrap; font-size: 12px; color: #8fa198; max-height: 240px; overflow: auto; }
+</style>
+</head>
+<body>
+<main>
+  <header>🍄 Mush It <span id="st"></span></header>
+  <button id="connect" class="primary wide" style="margin-bottom:10px">🔗 Connecter l'ESP32</button>
+
+  <div class="card"><div class="lbl">Humidité</div>
+    <div class="big"><span id="h">--</span>%</div><div class="hint" id="age"></div></div>
+
+  <div class="row">
+    <div class="card"><div class="lbl">Température</div><div class="mid"><span id="t">--</span>°C</div></div>
+    <div class="card"><div class="lbl">Humidificateur</div><div class="mid" id="r">--</div><div class="hint" id="m"></div></div>
+  </div>
+
+  <div class="card"><div class="lbl">Consigne (ON sous consigne − 2 %, OFF à la consigne)</div>
+    <div class="sp"><button id="minus">−</button><span class="mid"><span id="c">--</span>%</span><button id="plus">+</button></div>
+    <button id="apply" class="primary wide" disabled>Appliquer</button></div>
+
+  <div class="card"><div class="lbl">Mode du relais (un mode forcé repasse en AUTO après 60 min)</div>
+    <div class="modes"><button data-cmd="AUTO">AUTO</button><button data-cmd="ON">Forcer ON</button><button data-cmd="OFF">Forcer OFF</button></div></div>
+
+  <div class="card"><div class="lbl">Google Sheets</div><div class="hint" id="sheet"></div>
+    <details><summary class="hint">Réglages</summary>
+      <input id="url" placeholder="https://script.google.com/macros/s/…/exec">
+      <button id="test" class="wide">Enregistrer et envoyer une ligne TEST</button></details></div>
+
+  <details class="card"><summary class="hint">Journal</summary><pre id="log"></pre></details>
+</main>
+
+<script>
+// ===== Réglages =====
+const NUS = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';   // service « UART » Nordic de l'ESP32
+const RX  = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';   // on y écrit les commandes (SET:88, ON, OFF, AUTO, GET)
+const TX  = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';   // l'ESP32 y publie ses mesures
+const PERIOD = 5 * 60e3;                               // une ligne dans Sheets toutes les 5 min
+const $ = id => document.getElementById(id);
+
+// ===== État =====
+let dev, rx, connecting = false;          // appareil BLE, caractéristique d'écriture
+let last = null, lastAt = 0;              // dernière mesure reçue et son heure
+let draft = null, editing = false;        // consigne affichée (modifiable avant « Appliquer »)
+let buf = '', dec = new TextDecoder();    // tampon pour recoller les paquets BLE
+let acc = { n: 0, t: 0, h: 0, on: 0 };    // cumul des mesures de la fenêtre de 5 min
+let queue = JSON.parse(localStorage.q || '[]');   // lignes pas encore envoyées (gardées si pas d'Internet)
+let next = Math.ceil(Date.now() / PERIOD) * PERIOD, sending = false, lastTry = 0, lastOk = 0;
+
+// L'URL de l'Apps Script peut être fournie dans le lien : …/mushit/#sheet=https://script.google.com/…/exec
+if (location.hash.startsWith('#sheet=')) {
+  localStorage.url = decodeURIComponent(location.hash.slice(7));
+  history.replaceState(null, '', location.pathname);   // on l'efface de la barre d'adresse
+}
+$('url').value = localStorage.url || '';
+
+const log = s => $('log').textContent = new Date().toLocaleTimeString() + '  ' + s + '\n' + $('log').textContent.slice(0, 4000);
+const wake = () => navigator.wakeLock?.request('screen').catch(() => {});   // écran toujours allumé
+document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && wake());
+
+// ===== Bluetooth =====
+$('connect').onclick = async () => {
+  wake();
+  try {
+    dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [NUS] }, { namePrefix: 'MushIt' }], optionalServices: [NUS] });
+    dev.addEventListener('gattserverdisconnected', () => { rx = null; ui(); log('Bluetooth perdu, reconnexion…'); connect(); });
+    connect();
+  } catch (e) { log('Bluetooth : ' + e.message); }
+};
+
+// Se connecte et réessaie tout seul (2 s, 4 s, 8 s… jusqu'à 30 s) tant que ça échoue
+async function connect() {
+  if (connecting) return;
+  connecting = true;
+  for (let wait = 2000; dev && !rx; wait = Math.min(wait * 2, 30e3)) {
+    try {
+      const svc = await (await dev.gatt.connect()).getPrimaryService(NUS);
+      const tx = await svc.getCharacteristic(TX);
+      tx.addEventListener('characteristicvaluechanged', onData);   // même fonction : jamais branchée deux fois
+      await tx.startNotifications();
+      buf = ''; dec = new TextDecoder();
+      rx = await svc.getCharacteristic(RX);
+      log('Connecté à ' + dev.name); ui(); send('GET');
+    } catch (e) {
+      log('Connexion impossible (' + e.message + '), nouvel essai dans ' + wait / 1000 + ' s');
+      await new Promise(ok => setTimeout(ok, wait));
+    }
+  }
+  connecting = false;
+}
+
+// L'ESP32 envoie des lignes JSON coupées en paquets de 20 octets : on recolle jusqu'au retour à la ligne
+function onData(e) {
+  buf += dec.decode(e.target.value, { stream: true });
+  for (let i; (i = buf.indexOf('\n')) >= 0; buf = buf.slice(i + 1)) {
+    const line = buf.slice(0, i);
+    try { onMessage(JSON.parse(line)); } catch { log('Reçu illisible : ' + line); }
+  }
+}
+
+// Message de l'ESP32 : soit un texte {msg}/{err}, soit une mesure {t,h,c,r,m,e,f}
+function onMessage(d) {
+  if (d.msg || d.err) return log((d.err ? '⚠ ' : 'ESP32 : ') + (d.msg || d.err));
+  last = d; lastAt = Date.now();
+  if (!editing) draft = d.c;
+  if (!d.e) { acc.n++; acc.t += d.t; acc.h += d.h; acc.on += d.r === 1; }   // pour la moyenne de 5 min
+  ui();
+}
+
+// Envoie une commande. Les écritures BLE passent une par une (Chrome refuse deux écritures simultanées).
+let chain = Promise.resolve();
+function send(cmd) {
+  if (!rx) return log("Pas connecté à l'ESP32");
+  const ch = rx;
+  chain = chain.then(() => ch.writeValueWithResponse(new TextEncoder().encode(cmd + '\n')))
+               .then(() => log('→ ' + cmd), e => log('Échec « ' + cmd + ' » : ' + e.message));
+}
+
+// ===== Boutons =====
+const step = k => { if (draft === null) return; draft = Math.min(99, Math.max(40, Math.round(draft) + k)); editing = true; ui(); };
+$('minus').onclick = () => step(-1);
+$('plus').onclick = () => step(+1);
+$('apply').onclick = () => { send('SET:' + draft); editing = false; };
+document.querySelectorAll('[data-cmd]').forEach(b => b.onclick = () => send(b.dataset.cmd));
+$('test').onclick = () => { localStorage.url = $('url').value.trim(); queue.push({ ts: Date.now(), m: 'TEST', n: 0 }); flush(); };
+
+// ===== Google Sheets =====
+// Envoie la file d'attente à l'Apps Script. Corps en texte brut = pas de blocage CORS de la part de Google.
+async function flush() {
+  if (sending || !queue.length || !localStorage.url) return;
+  sending = true; lastTry = Date.now();
+  const batch = queue.slice(0, 100);
+  try {
+    const j = await (await fetch(localStorage.url, { method: 'POST', body: JSON.stringify({ rows: batch }) })).json();
+    if (!j.ok) throw Error(j.error);
+    queue.splice(0, batch.length); lastOk = Date.now();
+    log('Sheets : ' + j.added + ' ligne(s) ajoutée(s)');
+  } catch (e) { log('⚠ Envoi Sheets échoué (' + e.message + '), nouvel essai dans 1 min'); }
+  localStorage.q = JSON.stringify(queue.slice(-3000));   // ~10 jours de lignes max
+  sending = false;
+  if (queue.length && lastOk > lastTry) flush();          // plus de 100 lignes en attente : on continue
+}
+
+// Toutes les secondes : clôture de la fenêtre de 5 min, nouvel essai d'envoi, rafraîchissement de l'écran
+setInterval(() => {
+  if (Date.now() >= next) {
+    if (acc.n) queue.push({ ts: next, t: +(acc.t / acc.n).toFixed(2), h: +(acc.h / acc.n).toFixed(2), c: last.c,
+      r: last.r < 0 ? '—' : last.r ? 'ON' : 'OFF', m: last.m === 'AUTO' ? 'AUTO' : last.m + ' forcé',
+      on: Math.round(100 * acc.on / acc.n), n: acc.n });
+    acc = { n: 0, t: 0, h: 0, on: 0 };
+    next = Math.ceil((Date.now() + 1) / PERIOD) * PERIOD;
+    lastTry = 0;                                           // envoi immédiat
+  }
+  if (queue.length && Date.now() - lastTry > 60e3) flush();
+  ui();
+}, 1000);
+
+// ===== Affichage =====
+function ui() {
+  const d = last, ok = d && !d.e;
+  $('st').textContent = !navigator.bluetooth ? '⚠ ouvrir dans Chrome' : rx ? '🟢 connecté' : dev ? '🟠 reconnexion…' : '🔴 déconnecté';
+  $('connect').hidden = !!rx;
+  $('h').textContent = ok ? d.h.toFixed(1) : '--';
+  $('h').className = ok ? (d.h < d.c - 2 ? 'warn' : 'ok') : '';                // orange = trop sec
+  $('t').textContent = ok ? d.t.toFixed(1) : '--';
+  $('age').textContent = !d ? 'En attente de données' : d.e ? '⚠ Capteur en défaut (relais coupé en AUTO)'
+    : 'Mesure d’il y a ' + Math.round((Date.now() - lastAt) / 1000) + ' s';
+  $('r').textContent = !d ? '--' : d.r < 0 ? '—' : d.r ? 'ON' : 'OFF';
+  $('r').className = 'mid ' + (d?.r === 1 ? 'ok' : '');
+  $('m').textContent = !d ? '' : d.m === 'AUTO' ? 'mode AUTO' : `forcé ${d.m}, AUTO dans ${d.f} min`;
+  $('c').textContent = draft ?? '--';
+  $('c').className = editing ? 'warn' : '';
+  $('apply').disabled = !rx || !d || draft === d.c;
+  document.querySelectorAll('[data-cmd]').forEach(b => { b.disabled = !rx; b.classList.toggle('sel', d?.m === b.dataset.cmd); });
+  $('sheet').textContent = (localStorage.url ? '' : '⚠ URL à renseigner dans Réglages · ')
+    + (lastOk ? 'dernier envoi ' + new Date(lastOk).toLocaleTimeString() : 'aucun envoi pour l’instant')
+    + (queue.length ? ` · ${queue.length} en attente` : '')
+    + ` · prochaine ligne dans ${Math.ceil((next - Date.now()) / 60e3)} min (${acc.n} mesures)`;
+}
+wake(); ui();
+</script>
+</body>
+</html>
